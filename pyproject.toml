@@ -1,0 +1,11 @@
+[project]
+name = "ntsb-acquire"
+version = "0.1.0"
+description = "Acquisition layer for CAROL metadata, NTSB docket enumeration, selective artifact download, and promotion into ntsb-report-flow."
+readme = "README.md"
+requires-python = "==3.12.13"
+dependencies = []
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
