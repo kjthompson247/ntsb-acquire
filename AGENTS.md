@@ -1,0 +1,6 @@
+- Never collapse the project into one giant file.
+- Keep Python pinned to 3.12.13.
+- Keep dependencies pinned exactly.
+- Preserve deterministic hashing and append-only manifest behavior.
+- Do not alter downstream ntsb-report-flow contracts without an adapter and docs.
+- Run tests, ruff, and mypy before stopping.
