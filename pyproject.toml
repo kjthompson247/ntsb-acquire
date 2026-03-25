@@ -4,8 +4,52 @@ version = "0.1.0"
 description = "Acquisition layer for CAROL metadata, NTSB docket enumeration, selective artifact download, and promotion into ntsb-report-flow."
 readme = "README.md"
 requires-python = "==3.12.13"
-dependencies = []
+dependencies = [
+    "typer==0.18.0",
+    "httpx==0.27.0",
+    "pydantic==2.7.4",
+    "pydantic-settings==2.3.4",
+    "beautifulsoup4==4.12.3",
+    "lxml==5.2.2",
+    "tenacity==8.3.0",
+    "diskcache==5.6.3",
+    "rich==13.7.1",
+]
+
+[project.scripts]
+ntsb-acquire = "ntsb_acquire.cli:app"
 
 [build-system]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
+
+[dependency-groups]
+dev = [
+    "pytest==8.2.2",
+    "ruff==0.4.4",
+    "mypy==1.10.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/ntsb_acquire"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["UP007"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/ntsb_acquire/cli.py" = ["B008"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+strict = true
+warn_unused_configs = true
