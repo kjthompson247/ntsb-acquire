@@ -1,0 +1,261 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+
+from ntsb_acquire.config import AppConfig
+from ntsb_acquire.db import connect_sqlite, fetch_all, init_db
+from ntsb_acquire.dockets import (
+    DocketClient,
+    enumerate_docket,
+    parse_docket_html,
+    parse_docket_html_result,
+)
+from ntsb_acquire.http import HttpClient
+from ntsb_acquire.runtime import create_run_context
+
+FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "dockets"
+
+
+def load_fixture(name: str) -> str:
+    return (FIXTURE_DIR / name).read_text(encoding="utf-8")
+
+
+def make_http_client(html: str) -> HttpClient:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, text=html, request=request)
+
+    transport = httpx.MockTransport(handler)
+    client = httpx.Client(transport=transport)
+    return HttpClient(
+        client,
+        rate_limit_per_second=1000.0,
+        max_retries=0,
+        backoff_seconds=0.0,
+        sleeper=lambda _: None,
+        monotonic=lambda: 0.0,
+    )
+
+
+def test_parse_docket_html_happy_path_extracts_metadata_and_sorted_items() -> None:
+    html = load_fixture("happy_path.html")
+
+    parsed = parse_docket_html_result(
+        ntsb_number="DCA24FM001",
+        html=html,
+        public_url="https://example.test/dockets/DCA24FM001",
+    )
+    docket, items = parsed.docket, parsed.items
+
+    assert docket.docket_id == "ntsb:docket:DCA24FM001"
+    assert docket.item_count == 2
+    assert parsed.ordinal_is_stable is True
+    assert docket.creation_date == "2024-03-01"
+    assert docket.last_modified == "2024-03-05"
+    assert docket.public_release_at == "2024-03-06"
+    assert [item.ordinal for item in items] == [1, 2]
+    assert items[0].title == "Operations Group Chairman Factual Report"
+    assert items[0].download_url == "https://example.test/docs/operations.pdf"
+
+
+def test_parse_docket_html_uses_normalized_metadata_for_fingerprints() -> None:
+    html = load_fixture("happy_path.html")
+    whitespace_variant = html.replace(
+        "<td>2</td>",
+        "<td>\n          2\n        </td>",
+    ).replace(
+        "Operations Group Chairman Factual Report",
+        "Operations   Group   Chairman   Factual   Report",
+    )
+
+    first = parse_docket_html_result(
+        ntsb_number="DCA24FM001",
+        html=html,
+        public_url="https://example.test/dockets/DCA24FM001",
+    )
+    second = parse_docket_html_result(
+        ntsb_number="DCA24FM001",
+        html=whitespace_variant,
+        public_url="https://example.test/dockets/DCA24FM001",
+    )
+
+    assert first.ordinal_is_stable is True
+    assert first.docket.source_fingerprint == second.docket.source_fingerprint
+    assert [item.source_fingerprint for item in first.items] == [
+        item.source_fingerprint for item in second.items
+    ]
+
+
+def test_parse_docket_html_tolerates_missing_fields_without_identity_drift() -> None:
+    html = load_fixture("missing_fields.html")
+
+    parsed = parse_docket_html_result(
+        ntsb_number="DCA24FM001",
+        html=html,
+        public_url="https://example.test/dockets/DCA24FM001",
+    )
+    docket, items = parsed.docket, parsed.items
+
+    assert docket.item_count == 2
+    assert parsed.ordinal_is_stable is False
+    assert [item.ordinal for item in items] == [1, 2]
+    assert items[0].display_type is None
+    assert items[1].docket_item_id == "ntsb:docket_item:DCA24FM001:2:interview_transcript"
+
+
+def test_parse_docket_html_filters_noise_rows() -> None:
+    html = load_fixture("noise.html")
+
+    _, items = parse_docket_html(
+        ntsb_number="DCA24FM001",
+        html=html,
+        public_url="https://example.test/dockets/DCA24FM001",
+    )
+
+    assert len(items) == 1
+    assert items[0].title == "Factual Attachment"
+
+
+def test_enumerate_docket_suppresses_mutation_for_unstable_ordinals(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "state" / "acquisition.db"
+    manifest_path = tmp_path / "manifests" / "docket_enumeration.jsonl"
+    init_db(sqlite_path)
+
+    stable_html = load_fixture("happy_path.html")
+    unstable_html = load_fixture("unstable_ordinals.html")
+    config = AppConfig(
+        data_root=tmp_path / "data",
+        sqlite_path=sqlite_path,
+        downstream_raw_root=tmp_path / "corpus" / "raw",
+        docket_base_url="https://example.test/dockets",
+    )
+    first_run_context = create_run_context(config, run_id="run_one")
+    second_run_context = create_run_context(config, run_id="run_two")
+
+    with connect_sqlite(sqlite_path) as connection:
+        stable_result = enumerate_docket(
+            connection,
+            DocketClient(
+                base_url="https://example.test/dockets",
+                http_client=make_http_client(stable_html),
+            ),
+            ntsb_number="DCA24FM001",
+            run_context=first_run_context,
+            manifest_path=manifest_path,
+        )
+        rows_before = fetch_all(
+            connection,
+            (
+                "SELECT docket_item_id, ordinal, title, is_active "
+                "FROM docket_items_current ORDER BY ordinal"
+            ),
+        )
+        unstable_result = enumerate_docket(
+            connection,
+            DocketClient(
+                base_url="https://example.test/dockets",
+                http_client=make_http_client(unstable_html),
+            ),
+            ntsb_number="DCA24FM001",
+            run_context=second_run_context,
+            manifest_path=manifest_path,
+        )
+        rows_after = fetch_all(
+            connection,
+            (
+                "SELECT docket_item_id, ordinal, title, is_active "
+                "FROM docket_items_current ORDER BY ordinal"
+            ),
+        )
+
+    manifest_records = [
+        json.loads(line)
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert stable_result.item_count == 2
+    assert stable_result.ordinal_is_stable is True
+    assert unstable_result.item_count == 2
+    assert unstable_result.ordinal_is_stable is False
+    assert unstable_result.mutation_suppressed is True
+    assert unstable_result.changed is True
+    assert rows_before == rows_after
+    assert [row["is_active"] for row in rows_after] == [1, 1]
+    assert [record["changed"] for record in manifest_records] == [True, True]
+    assert "ordinal_stability=stable" in manifest_records[0]["note"]
+    assert "ordinal_stability=unstable" in manifest_records[1]["note"]
+    assert "current_state_mutation=suppressed" in manifest_records[1]["note"]
+    assert [record["recorded_at"] for record in manifest_records] == [
+        first_run_context.started_at,
+        second_run_context.started_at,
+    ]
+
+
+def test_enumerate_docket_is_stable_across_reruns(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "state" / "acquisition.db"
+    manifest_path = tmp_path / "manifests" / "docket_enumeration.jsonl"
+    init_db(sqlite_path)
+
+    html = load_fixture("happy_path.html")
+    config = AppConfig(
+        data_root=tmp_path / "data",
+        sqlite_path=sqlite_path,
+        downstream_raw_root=tmp_path / "corpus" / "raw",
+        docket_base_url="https://example.test/dockets",
+    )
+    first_run_context = create_run_context(config, run_id="run_one")
+    second_run_context = create_run_context(config, run_id="run_two")
+
+    with connect_sqlite(sqlite_path) as connection:
+        first_result = enumerate_docket(
+            connection,
+            DocketClient(
+                base_url="https://example.test/dockets",
+                http_client=make_http_client(html),
+            ),
+            ntsb_number="DCA24FM001",
+            run_context=first_run_context,
+            manifest_path=manifest_path,
+        )
+        second_result = enumerate_docket(
+            connection,
+            DocketClient(
+                base_url="https://example.test/dockets",
+                http_client=make_http_client(html),
+            ),
+            ntsb_number="DCA24FM001",
+            run_context=second_run_context,
+            manifest_path=manifest_path,
+        )
+        rows = fetch_all(
+            connection,
+            (
+                "SELECT docket_item_id, ordinal, last_run_id, is_active "
+                "FROM docket_items_current ORDER BY ordinal"
+            ),
+        )
+        docket_rows = fetch_all(
+            connection,
+            "SELECT raw_html_path, last_run_id FROM dockets_current WHERE ntsb_number = ?",
+            ("DCA24FM001",),
+        )
+
+    manifest_records = [
+        json.loads(line)
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert first_result.item_count == 2
+    assert first_result.changed is True
+    assert second_result.changed is False
+    assert [row["ordinal"] for row in rows] == [1, 2]
+    assert [row["is_active"] for row in rows] == [1, 1]
+    assert [row["last_run_id"] for row in rows] == ["run_two", "run_two"]
+    assert Path(docket_rows[0]["raw_html_path"]).exists()
+    assert [record["changed"] for record in manifest_records] == [True, False]
+    assert [record["recorded_at"] for record in manifest_records] == [
+        first_run_context.started_at,
+        second_run_context.started_at,
+    ]
