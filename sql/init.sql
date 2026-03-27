@@ -43,6 +43,24 @@ CREATE TABLE IF NOT EXISTS dockets_current (
     last_run_id TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS docket_search_results_current (
+    ntsb_number TEXT PRIMARY KEY,
+    project_id TEXT NOT NULL,
+    result_url TEXT NOT NULL,
+    event_date TEXT,
+    city TEXT,
+    state_or_region TEXT,
+    docket_details TEXT,
+    accident_description TEXT,
+    source_fingerprint TEXT,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    last_run_id TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_docket_search_results_current_project_id
+ON docket_search_results_current(project_id);
+
 CREATE TABLE IF NOT EXISTS docket_items_current (
     docket_item_id TEXT PRIMARY KEY,
     ntsb_number TEXT NOT NULL,

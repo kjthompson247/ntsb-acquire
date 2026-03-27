@@ -9,7 +9,14 @@ from typing import Any, cast
 from pydantic import BaseModel
 
 from ntsb_acquire.hashing import canonical_json
-from ntsb_acquire.models import Docket, DocketItem, DownloadRecord, Investigation, PromotionRecord
+from ntsb_acquire.models import (
+    Docket,
+    DocketItem,
+    DocketSearchResult,
+    DownloadRecord,
+    Investigation,
+    PromotionRecord,
+)
 from ntsb_acquire.normalize import slugify
 
 PACKAGE_ROOT = Path(__file__).resolve().parents[2]
@@ -378,6 +385,114 @@ def upsert_docket(
     return changed
 
 
+def upsert_docket_search_result(
+    connection: sqlite3.Connection,
+    result: DocketSearchResult | Mapping[str, Any],
+    observed_at: str,
+    run_id: str,
+) -> bool:
+    payload = _as_mapping(result)
+    ntsb_number = str(payload["ntsb_number"]).strip()
+    values = {
+        "project_id": str(payload["project_id"]).strip(),
+        "result_url": str(payload["result_url"]).strip(),
+        "event_date": payload.get("event_date"),
+        "city": payload.get("city"),
+        "state_or_region": payload.get("state_or_region"),
+        "docket_details": payload.get("docket_details"),
+        "accident_description": payload.get("accident_description"),
+        "source_fingerprint": payload.get("source_fingerprint"),
+        "first_seen_at": observed_at,
+        "last_seen_at": observed_at,
+        "last_run_id": run_id,
+    }
+    material_keys = [
+        "project_id",
+        "result_url",
+        "event_date",
+        "city",
+        "state_or_region",
+        "docket_details",
+        "accident_description",
+        "source_fingerprint",
+    ]
+
+    existing = _fetch_current_row(
+        connection,
+        "docket_search_results_current",
+        "ntsb_number",
+        ntsb_number,
+    )
+    if existing is None:
+        with connection:
+            connection.execute(
+                """
+                INSERT INTO docket_search_results_current (
+                    ntsb_number,
+                    project_id,
+                    result_url,
+                    event_date,
+                    city,
+                    state_or_region,
+                    docket_details,
+                    accident_description,
+                    source_fingerprint,
+                    first_seen_at,
+                    last_seen_at,
+                    last_run_id
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ntsb_number,
+                    values["project_id"],
+                    values["result_url"],
+                    values["event_date"],
+                    values["city"],
+                    values["state_or_region"],
+                    values["docket_details"],
+                    values["accident_description"],
+                    values["source_fingerprint"],
+                    observed_at,
+                    observed_at,
+                    run_id,
+                ),
+            )
+        return True
+
+    changed = not _row_material_matches(existing, values, material_keys)
+    with connection:
+        connection.execute(
+            """
+            UPDATE docket_search_results_current
+            SET project_id = ?,
+                result_url = ?,
+                event_date = ?,
+                city = ?,
+                state_or_region = ?,
+                docket_details = ?,
+                accident_description = ?,
+                source_fingerprint = ?,
+                last_seen_at = ?,
+                last_run_id = ?
+            WHERE ntsb_number = ?
+            """,
+            (
+                values["project_id"],
+                values["result_url"],
+                values["event_date"],
+                values["city"],
+                values["state_or_region"],
+                values["docket_details"],
+                values["accident_description"],
+                values["source_fingerprint"],
+                observed_at,
+                run_id,
+                ntsb_number,
+            ),
+        )
+    return changed
+
+
 def replace_docket_items(
     connection: sqlite3.Connection,
     ntsb_number: str,
@@ -635,49 +750,38 @@ def register_blob(
         "media_type": media_type,
         "size_bytes": int(size_bytes),
     }
-
-    if existing is None:
-        with connection:
-            connection.execute(
-                """
-                INSERT INTO blobs_current (
-                    blob_sha256,
-                    blob_path,
-                    media_type,
-                    size_bytes,
-                    first_downloaded_at,
-                    first_run_id,
-                    last_verified_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    blob_sha256,
-                    blob_path,
-                    media_type,
-                    int(size_bytes),
-                    downloaded_at,
-                    run_id,
-                    downloaded_at,
-                ),
-            )
-        return True
-
-    changed = not _row_material_matches(
-        existing,
+    changed = existing is None or not _row_material_matches(
+        existing or {},
         values,
         ["blob_path", "media_type", "size_bytes"],
     )
     with connection:
         connection.execute(
             """
-            UPDATE blobs_current
-            SET blob_path = ?,
-                media_type = ?,
-                size_bytes = ?,
-                last_verified_at = ?
-            WHERE blob_sha256 = ?
+            INSERT INTO blobs_current (
+                blob_sha256,
+                blob_path,
+                media_type,
+                size_bytes,
+                first_downloaded_at,
+                first_run_id,
+                last_verified_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(blob_sha256) DO UPDATE SET
+                blob_path = excluded.blob_path,
+                media_type = excluded.media_type,
+                size_bytes = excluded.size_bytes,
+                last_verified_at = excluded.last_verified_at
             """,
-            (blob_path, media_type, int(size_bytes), downloaded_at, blob_sha256),
+            (
+                blob_sha256,
+                blob_path,
+                media_type,
+                int(size_bytes),
+                downloaded_at,
+                run_id,
+                downloaded_at,
+            ),
         )
     return changed
 
@@ -916,6 +1020,16 @@ def upsert_docket_current(
     run_id: str,
 ) -> None:
     upsert_docket(connection, docket, observed_at, run_id)
+
+
+def upsert_docket_search_result_current(
+    connection: sqlite3.Connection,
+    result: DocketSearchResult | Mapping[str, Any],
+    *,
+    observed_at: str,
+    run_id: str,
+) -> bool:
+    return upsert_docket_search_result(connection, result, observed_at, run_id)
 
 
 def upsert_docket_item_current(

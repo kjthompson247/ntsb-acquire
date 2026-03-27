@@ -51,12 +51,48 @@ class HttpClient:
         url: str,
         *,
         params: QueryParams | None = None,
+        data: Mapping[str, str] | None = None,
     ) -> httpx.Response:
         last_error: Exception | None = None
         for attempt in range(self._max_retries + 1):
             self._respect_rate_limit()
             try:
-                response = self._client.request(method, url, params=params)
+                response = self._client.request(method, url, params=params, data=data)
+                if response.status_code == 429 or response.status_code >= 500:
+                    response.raise_for_status()
+                return response
+            except httpx.HTTPStatusError as error:
+                last_error = error
+                if attempt >= self._max_retries:
+                    raise
+                self._sleeper(self._backoff_seconds * (attempt + 1))
+            except httpx.HTTPError as error:
+                last_error = error
+                if attempt >= self._max_retries:
+                    raise
+                self._sleeper(self._backoff_seconds * (attempt + 1))
+        assert last_error is not None
+        raise last_error
+    def request_json(
+        self,
+        method: str,
+        url: str,
+        *,
+        json_body: object | None = None,
+        headers: Mapping[str, str] | None = None,
+        cookies: dict[str, str] | None = None,
+    ) -> httpx.Response:
+        last_error: Exception | None = None
+        for attempt in range(self._max_retries + 1):
+            self._respect_rate_limit()
+            try:
+                response = self._client.request(
+                    method,
+                    url,
+                    json=json_body,
+                    headers=headers,
+                    cookies=cookies,
+                )
                 if response.status_code == 429 or response.status_code >= 500:
                     response.raise_for_status()
                 return response

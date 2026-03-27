@@ -65,10 +65,34 @@ def _parse_counts(text: str) -> tuple[int | None, int | None]:
 
 
 def _candidate_rows(soup: Any) -> list[Any]:
-    table = soup.find("table")
-    if table is None:
+    tables = list(soup.find_all("table"))
+    for table in tables:
+        rows = list(table.find_all("tr"))
+        if not rows:
+            continue
+        header_text = " ".join(_text(cell).lower() for cell in rows[0].find_all(["th", "td"]))
+        if "title" in header_text and any(row.find("a", href=True) for row in rows[1:]):
+            return rows
+
+    if not tables:
         return []
-    return list(table.find_all("tr"))
+    return list(tables[0].find_all("tr"))
+
+
+def _cell_integer(cell: Any) -> int | None:
+    text = _text(cell)
+    if INTEGER_RE.fullmatch(text):
+        return int(text)
+    return None
+
+
+def _is_pdf_href(href: str) -> bool:
+    normalized_href = href.lower()
+    return (
+        normalized_href.endswith(".pdf")
+        or ".pdf?" in normalized_href
+        or "fileextension=pdf" in normalized_href
+    )
 
 
 @dataclass(frozen=True)
@@ -105,7 +129,7 @@ def _parse_candidate_items(*, soup: Any, public_url: str) -> list[_ParsedCandida
         if not title:
             continue
         if "photo" in title.lower() and not any(
-            link["href"].lower().endswith(".pdf") for link in links
+            _is_pdf_href(link["href"]) for link in links
         ):
             continue
 
@@ -115,13 +139,18 @@ def _parse_candidate_items(*, soup: Any, public_url: str) -> list[_ParsedCandida
         )
 
         pdf_link = next(
-            (link["href"] for link in links if link["href"].lower().endswith(".pdf")),
+            (link["href"] for link in links if _is_pdf_href(link["href"])),
             None,
         )
         href = pdf_link or (links[0]["href"] if links else None)
-        display_type_text = _text(cells[2]) if len(cells) > 2 else ""
+        if len(cells) >= 6:
+            page_count = _cell_integer(cells[2])
+            photo_count = _cell_integer(cells[3])
+            display_type_text = _text(cells[4])
+        else:
+            page_count, photo_count = _parse_counts(row_text)
+            display_type_text = _text(cells[2]) if len(cells) > 2 else ""
         display_type = display_type_text or None
-        page_count, photo_count = _parse_counts(row_text)
 
         if href is None:
             continue
@@ -277,12 +306,11 @@ class DocketClient:
         self._base_url = base_url.rstrip("/")
         self._http_client = http_client
 
-    def docket_url(self, ntsb_number: str) -> str:
-        normalized_ntsb_number = normalize_ntsb_number(ntsb_number)
-        return f"{self._base_url}/{normalized_ntsb_number}"
+    def docket_url(self, project_id: str) -> str:
+        return f"{self._base_url}?ProjectID={project_id}"
 
-    def fetch_docket_html(self, ntsb_number: str) -> tuple[str, str]:
-        url = self.docket_url(ntsb_number)
+    def fetch_docket_html(self, project_id: str) -> tuple[str, str]:
+        url = self.docket_url(project_id)
         return self._http_client.get_text(url), url
 
 
@@ -304,8 +332,25 @@ def enumerate_docket(
     manifest_path: Path,
 ) -> DocketEnumerationResult:
     observed_at = run_context.started_at
-    html, public_url = client.fetch_docket_html(ntsb_number)
     normalized_ntsb_number = normalize_ntsb_number(ntsb_number)
+    investigation = fetch_one(
+        connection,
+        "SELECT project_id FROM investigations_current WHERE ntsb_number = ?",
+        (normalized_ntsb_number,),
+    )
+    project_id = investigation["project_id"] if investigation is not None else None
+    if not isinstance(project_id, str) or not project_id.strip():
+        search_result = fetch_one(
+            connection,
+            "SELECT project_id FROM docket_search_results_current WHERE ntsb_number = ?",
+            (normalized_ntsb_number,),
+        )
+        project_id = search_result["project_id"] if search_result is not None else None
+    if not isinstance(project_id, str) or not project_id.strip():
+        raise ValueError(
+            f"project_id is required for docket enumeration for {normalized_ntsb_number}"
+        )
+    html, public_url = client.fetch_docket_html(project_id.strip())
     raw_html_path = (
         run_context.paths.acquisition_raw_root / "dockets" / f"{normalized_ntsb_number}.html"
     )
@@ -365,6 +410,7 @@ def enumerate_docket(
             run_id=run_context.run_id,
             source=DOCKET_SOURCE,
             ntsb_number=normalized_ntsb_number,
+            project_id=project_id,
             action="enumerate_docket",
             input_fingerprint=docket.source_fingerprint,
             output_path=str(raw_html_path),

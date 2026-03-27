@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import httpx
 
 from ntsb_acquire.config import AppConfig
-from ntsb_acquire.db import connect_sqlite, fetch_all, init_db
+from ntsb_acquire.db import (
+    connect_sqlite,
+    fetch_all,
+    init_db,
+    upsert_docket_search_result_current,
+    upsert_investigation_current,
+)
 from ntsb_acquire.dockets import (
     DocketClient,
     enumerate_docket,
@@ -14,6 +21,8 @@ from ntsb_acquire.dockets import (
     parse_docket_html_result,
 )
 from ntsb_acquire.http import HttpClient
+from ntsb_acquire.identifiers import build_investigation_id
+from ntsb_acquire.models import DocketSearchResult, Investigation
 from ntsb_acquire.runtime import create_run_context
 
 FIXTURE_DIR = Path(__file__).resolve().parent / "fixtures" / "dockets"
@@ -36,6 +45,42 @@ def make_http_client(html: str) -> HttpClient:
         backoff_seconds=0.0,
         sleeper=lambda _: None,
         monotonic=lambda: 0.0,
+    )
+
+
+def seed_investigation(
+    connection: sqlite3.Connection,
+    *,
+    ntsb_number: str,
+    project_id: str,
+) -> None:
+    upsert_investigation_current(
+        connection,
+        Investigation(
+            investigation_id=build_investigation_id(ntsb_number),
+            ntsb_number=ntsb_number,
+            project_id=project_id,
+        ),
+        observed_at="2026-03-26T00:00:00Z",
+        run_id="seed_run",
+    )
+
+
+def seed_docket_search_result(
+    connection: sqlite3.Connection,
+    *,
+    ntsb_number: str,
+    project_id: str,
+) -> None:
+    upsert_docket_search_result_current(
+        connection,
+        DocketSearchResult(
+            ntsb_number=ntsb_number,
+            project_id=project_id,
+            result_url=f"https://example.test/Docket?ProjectID={project_id}",
+        ),
+        observed_at="2026-03-26T00:00:00Z",
+        run_id="seed_run",
     )
 
 
@@ -118,6 +163,130 @@ def test_parse_docket_html_filters_noise_rows() -> None:
     assert items[0].title == "Factual Attachment"
 
 
+def test_parse_docket_html_result_parses_public_docket_page_rows() -> None:
+    payload = """
+    <html>
+      <body>
+        <h2>Project Summary: Pipeline Investigation - 61 Docket Items - PLD21FR003</h2>
+        <table>
+          <tr>
+            <th>#</th>
+            <th>Title</th>
+            <th>Pgs</th>
+            <th>Photo</th>
+            <th>Type</th>
+            <th>File</th>
+          </tr>
+          <tr>
+            <td>2</td>
+            <td>PRELIMINARY REPORT</td>
+            <td>2</td>
+            <td>0</td>
+            <td>Text/Image</td>
+            <td>
+              <a
+                href="/Docket/Document/docBLOB?ID=13770445&FileExtension=pdf&FileName=Coolidge+AZ+Preliminary+Report-Rel.pdf"
+              >View</a>
+            </td>
+          </tr>
+          <tr>
+            <td>1</td>
+            <td>SURVIVAL FACTORS FACTUAL REPORT OF INVESTIGATION</td>
+            <td>23</td>
+            <td>0</td>
+            <td>Text/Image</td>
+            <td>
+              <a
+                href="/Docket/Document/docBLOB?ID=13770446&FileExtension=pdf&FileName=Survival+Factors+Factual+Report.pdf"
+              >View</a>
+            </td>
+          </tr>
+        </table>
+      </body>
+    </html>
+    """
+
+    parsed = parse_docket_html_result(
+        ntsb_number="PLD21FR003",
+        html=payload,
+        public_url="https://example.test/Docket?ProjectID=103697",
+    )
+
+    assert parsed.docket.item_count == 2
+    assert parsed.ordinal_is_stable is True
+    assert [item.ordinal for item in parsed.items] == [1, 2]
+    assert [item.title for item in parsed.items] == [
+        "SURVIVAL FACTORS FACTUAL REPORT OF INVESTIGATION",
+        "PRELIMINARY REPORT",
+    ]
+    assert parsed.items[0].download_url == (
+        "https://example.test/Docket/Document/docBLOB"
+        "?ID=13770446&FileExtension=pdf&FileName=Survival+Factors+Factual+Report.pdf"
+    )
+    assert parsed.items[0].page_count == 23
+    assert parsed.items[0].display_type == "Text/Image"
+
+
+def test_docket_client_uses_public_project_query_url() -> None:
+    client = DocketClient(
+        base_url="https://example.test/Docket",
+        http_client=make_http_client(""),
+    )
+    assert client.docket_url("103697") == "https://example.test/Docket?ProjectID=103697"
+
+
+def test_enumerate_docket_falls_back_to_docket_search_project_id(tmp_path: Path) -> None:
+    sqlite_path = tmp_path / "state" / "acquisition.db"
+    manifest_path = tmp_path / "manifests" / "docket_enumeration.jsonl"
+    init_db(sqlite_path)
+
+    html = load_fixture("happy_path.html")
+    requested_urls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requested_urls.append(str(request.url))
+        return httpx.Response(200, text=html, request=request)
+
+    config = AppConfig(
+        data_root=tmp_path / "data",
+        sqlite_path=sqlite_path,
+        downstream_raw_root=tmp_path / "corpus" / "raw",
+        docket_base_url="https://example.test/Docket",
+    )
+    run_context = create_run_context(config, run_id="run_one")
+    transport = httpx.MockTransport(handler)
+    client = DocketClient(
+        base_url="https://example.test/Docket",
+        http_client=HttpClient(
+            httpx.Client(transport=transport),
+            rate_limit_per_second=1000.0,
+            max_retries=0,
+            backoff_seconds=0.0,
+            sleeper=lambda _: None,
+            monotonic=lambda: 0.0,
+        ),
+    )
+
+    with connect_sqlite(sqlite_path) as connection:
+        seed_docket_search_result(connection, ntsb_number="DCA24FM001", project_id="103697")
+        result = enumerate_docket(
+            connection,
+            client,
+            ntsb_number="DCA24FM001",
+            run_context=run_context,
+            manifest_path=manifest_path,
+        )
+
+    manifest_records = [
+        json.loads(line)
+        for line in manifest_path.read_text(encoding="utf-8").splitlines()
+    ]
+
+    assert result.item_count == 2
+    assert requested_urls == ["https://example.test/Docket?ProjectID=103697"]
+    assert manifest_records[0]["project_id"] == "103697"
+
+
 def test_enumerate_docket_suppresses_mutation_for_unstable_ordinals(tmp_path: Path) -> None:
     sqlite_path = tmp_path / "state" / "acquisition.db"
     manifest_path = tmp_path / "manifests" / "docket_enumeration.jsonl"
@@ -129,16 +298,17 @@ def test_enumerate_docket_suppresses_mutation_for_unstable_ordinals(tmp_path: Pa
         data_root=tmp_path / "data",
         sqlite_path=sqlite_path,
         downstream_raw_root=tmp_path / "corpus" / "raw",
-        docket_base_url="https://example.test/dockets",
+        docket_base_url="https://example.test/Docket",
     )
     first_run_context = create_run_context(config, run_id="run_one")
     second_run_context = create_run_context(config, run_id="run_two")
 
     with connect_sqlite(sqlite_path) as connection:
+        seed_investigation(connection, ntsb_number="DCA24FM001", project_id="103697")
         stable_result = enumerate_docket(
             connection,
             DocketClient(
-                base_url="https://example.test/dockets",
+                base_url="https://example.test/Docket",
                 http_client=make_http_client(stable_html),
             ),
             ntsb_number="DCA24FM001",
@@ -155,7 +325,7 @@ def test_enumerate_docket_suppresses_mutation_for_unstable_ordinals(tmp_path: Pa
         unstable_result = enumerate_docket(
             connection,
             DocketClient(
-                base_url="https://example.test/dockets",
+                base_url="https://example.test/Docket",
                 http_client=make_http_client(unstable_html),
             ),
             ntsb_number="DCA24FM001",
@@ -203,16 +373,17 @@ def test_enumerate_docket_is_stable_across_reruns(tmp_path: Path) -> None:
         data_root=tmp_path / "data",
         sqlite_path=sqlite_path,
         downstream_raw_root=tmp_path / "corpus" / "raw",
-        docket_base_url="https://example.test/dockets",
+        docket_base_url="https://example.test/Docket",
     )
     first_run_context = create_run_context(config, run_id="run_one")
     second_run_context = create_run_context(config, run_id="run_two")
 
     with connect_sqlite(sqlite_path) as connection:
+        seed_investigation(connection, ntsb_number="DCA24FM001", project_id="103697")
         first_result = enumerate_docket(
             connection,
             DocketClient(
-                base_url="https://example.test/dockets",
+                base_url="https://example.test/Docket",
                 http_client=make_http_client(html),
             ),
             ntsb_number="DCA24FM001",
@@ -222,7 +393,7 @@ def test_enumerate_docket_is_stable_across_reruns(tmp_path: Path) -> None:
         second_result = enumerate_docket(
             connection,
             DocketClient(
-                base_url="https://example.test/dockets",
+                base_url="https://example.test/Docket",
                 http_client=make_http_client(html),
             ),
             ntsb_number="DCA24FM001",

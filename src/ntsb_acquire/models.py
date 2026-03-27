@@ -46,6 +46,18 @@ class Docket(StrictModel):
     source_fingerprint: str | None = None
 
 
+class DocketSearchResult(StrictModel):
+    ntsb_number: str
+    project_id: str
+    result_url: str
+    event_date: str | None = None
+    city: str | None = None
+    state_or_region: str | None = None
+    docket_details: str | None = None
+    accident_description: str | None = None
+    source_fingerprint: str | None = None
+
+
 class DocketItem(StrictModel):
     docket_item_id: str
     ntsb_number: str
