@@ -7,10 +7,17 @@ import httpx
 
 from ntsb_acquire.blobs import download_selected
 from ntsb_acquire.config import AppConfig
-from ntsb_acquire.db import connect_sqlite, fetch_all, init_db, upsert_docket_item_current
+from ntsb_acquire.db import (
+    connect_sqlite,
+    fetch_all,
+    init_db,
+    upsert_blob_current,
+    upsert_docket_item_current,
+)
 from ntsb_acquire.hashing import sha256_bytes
 from ntsb_acquire.http import HttpClient
-from ntsb_acquire.models import DocketItem, SelectionDecision
+from ntsb_acquire.identifiers import blob_relative_path
+from ntsb_acquire.models import BlobRecord, DocketItem, SelectionDecision
 from ntsb_acquire.runtime import create_run_context
 
 
@@ -245,6 +252,82 @@ def test_download_selected_reuses_existing_current_download_on_rerun(tmp_path: P
         first_context.started_at,
         second_context.started_at,
     ]
+
+
+def test_download_selected_tolerates_existing_blob_record_without_download_row(
+    tmp_path: Path,
+) -> None:
+    sqlite_path = tmp_path / "state" / "acquisition.db"
+    manifest_path = tmp_path / "manifests" / "downloads.jsonl"
+    init_db(sqlite_path)
+    pdf_bytes = b"%PDF-1.7 resume"
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            content=pdf_bytes,
+            headers={"content-type": "application/pdf"},
+            request=request,
+        )
+
+    config = AppConfig(
+        data_root=tmp_path / "data",
+        sqlite_path=sqlite_path,
+        downstream_raw_root=tmp_path / "corpus" / "raw",
+    )
+    run_context = create_run_context(config, run_id="run_one")
+    blob_sha256 = sha256_bytes(pdf_bytes)
+    blob_path = run_context.paths.acquisition_blobs_root / blob_relative_path(blob_sha256)
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(pdf_bytes)
+
+    with connect_sqlite(sqlite_path) as connection:
+        upsert_docket_item_current(
+            connection,
+            make_selected_item(
+                docket_item_id="ntsb:docket_item:DCA24FM001:1:selected_report_1",
+                ordinal=1,
+                download_url="https://example.test/one.pdf",
+            ),
+            observed_at="2026-03-25T04:00:00Z",
+            run_id="seed_run",
+        )
+        upsert_blob_current(
+            connection,
+            BlobRecord(
+                blob_sha256=blob_sha256,
+                blob_path=str(blob_path),
+                media_type="application/pdf",
+                size_bytes=len(pdf_bytes),
+            ),
+            observed_at="2026-03-25T04:05:00Z",
+            run_id="seed_run",
+        )
+        connection.commit()
+
+        result = download_selected(
+            connection,
+            make_http_client(httpx.MockTransport(handler)),
+            ntsb_number="DCA24FM001",
+            run_context=run_context,
+            manifest_path=manifest_path,
+        )
+        blob_rows = fetch_all(
+            connection,
+            "SELECT blob_sha256, blob_path FROM blobs_current ORDER BY blob_sha256",
+        )
+        download_rows = fetch_all(
+            connection,
+            "SELECT blob_sha256 FROM downloads_current ORDER BY docket_item_id",
+        )
+
+    assert result.downloaded == 1
+    assert result.reused == 0
+    assert len(blob_rows) == 1
+    assert blob_rows[0]["blob_sha256"] == blob_sha256
+    assert blob_rows[0]["blob_path"] == str(blob_path)
+    assert len(download_rows) == 1
+    assert download_rows[0]["blob_sha256"] == blob_sha256
 
 
 def test_download_selected_manifest_uses_run_context_started_at(tmp_path: Path) -> None:
