@@ -11,3 +11,9 @@ build/
 *.egg-info/
 .env
 .DS_Store
+
+# Local runtime data
+data/
+experiments/docket_search_sample.html
+experiments/docket_search_sample_files/
+
